@@ -1,0 +1,377 @@
+{
+  "id": "llWfLoanNotify01",
+  "name": "LendLoop A · Loan notifications",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "loan-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "4e755a89-6099-5786-806e-4f48fb167e4b",
+      "name": "Loan event (from Convex)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "e19daf53-5c1c-4760-bb80-2e70dae2425c"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Exact bytes Convex signed: the Webhook node's raw body (binary \"data\"),\n// decoded as UTF-8. Never re-serialize the parsed JSON: key order or spacing\n// would change and the signature would no longer match.\nconst out = [];\nconst items = $input.all();\nfor (let i = 0; i < items.length; i++) {\n  const headers = items[i].json.headers ?? {};\n  const raw = (await this.helpers.getBinaryDataBuffer(i, 'data')).toString('utf8');\n  const id = String(headers['webhook-id'] ?? '');\n  const timestamp = String(headers['webhook-timestamp'] ?? '');\n  out.push({ json: {\n    webhookId: id,\n    timestamp,\n    signatures: String(headers['webhook-signature'] ?? ''),\n    rawBody: raw,\n    signedContent: `${id}.${timestamp}.${raw}`,\n  } });\n}\nreturn out;\n"
+      },
+      "id": "ba85abda-9d89-5116-9a80-32adb00ddd77",
+      "name": "Read signed content",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.signedContent }}",
+        "dataPropertyName": "expected",
+        "encoding": "base64"
+      },
+      "id": "0c16e999-7882-5c59-b6d0-8552d41f9aaa",
+      "name": "Compute expected HMAC",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "llCryptoN8nIn001",
+          "name": "LendLoop Inbound Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Compares the HMAC computed by the Crypto node (credential: \"LendLoop Inbound\n// Secret\") with every v1 signature in the header, in constant time, and checks\n// the timestamp is within 5 minutes. This node never sees the secret.\nconst crypto = require('crypto');\nconst TOLERANCE_SECONDS = 300;\nconst j = $input.first().json;\n\nconst ts = Number(j.timestamp);\nconst fresh = /^\\d{1,12}$/.test(j.timestamp) && Math.abs(Date.now() / 1000 - ts) <= TOLERANCE_SECONDS;\nconst expected = Buffer.from(j.expected, 'base64');\nlet matched = false;\nfor (const part of j.signatures.split(' ')) {\n  const [version, value] = part.split(',');\n  if (version !== 'v1' || !value) continue;\n  const candidate = Buffer.from(value, 'base64');\n  if (candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected)) matched = true;\n}\n\nlet event = null;\nif (matched && fresh && j.webhookId) {\n  try { event = JSON.parse(j.rawBody); } catch { event = null; }\n}\n\n// Convex may resend after a lost response: skip ids we've already delivered.\nconst seen = $getWorkflowStaticData('global').delivered ?? {};\nreturn [{ json: { valid: event !== null, webhookId: j.webhookId, duplicate: Boolean(seen[j.webhookId]), event } }];\n"
+      },
+      "id": "d3dd4df3-8a9b-53cb-8a39-1bb72a4546c9",
+      "name": "Check signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "76b7df3f-0539-5d13-ac03-792e7b6efc20",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "73313cd8-820a-5c8d-a801-974878b75059",
+      "name": "Valid signature?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"error\":\"invalid signature\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "612a0425-7181-531f-91e0-65b969701a41",
+      "name": "Reject (401)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// One short, plain-text email per event, to the one person who needs it.\nconst APP_URL = 'http://localhost:3000'; // where the LendLoop app runs\nconst FROM = 'LendLoop <no-reply@lendloop.local>';\n\nconst { event, webhookId, duplicate } = $input.first().json;\nconst dates = event.startDate === event.endDate ? event.startDate : `${event.startDate} to ${event.endDate}`;\nconst hi = `Hi ${event.recipientName},\\n\\n`;\nconst bye = `\\n\\n— LendLoop, your neighborhood tool board`;\n\nconst MESSAGES = {\n  'loan.requested': {\n    subject: `${event.otherPartyName} would like to borrow your ${event.toolName}`,\n    text: `${hi}${event.otherPartyName} asked to borrow your ${event.toolName} for ${dates}.\\n\\nApprove or decline: ${APP_URL}/incoming${bye}`,\n  },\n  'loan.approved': {\n    subject: `Approved: ${event.toolName}, ${dates}`,\n    text: `${hi}${event.otherPartyName} approved your request for the ${event.toolName} (${dates}). Their contact details are in LendLoop so you can arrange pickup.\\n\\n${APP_URL}/requests${bye}`,\n  },\n  'loan.declined': {\n    subject: `Your request for the ${event.toolName} was declined`,\n    text: `${hi}Your request for the ${event.toolName} (${dates}) wasn't approved this time. Other neighbors may have something similar.\\n\\n${APP_URL}/tools${bye}`,\n  },\n  'loan.cancelled': {\n    subject: `${event.otherPartyName} cancelled their request for your ${event.toolName}`,\n    text: `${hi}${event.otherPartyName} no longer needs your ${event.toolName} for ${dates}. Nothing to do.${bye}`,\n  },\n  'loan.returned': {\n    subject: `Thanks for returning the ${event.toolName}`,\n    text: `${hi}${event.otherPartyName} marked the ${event.toolName} as returned. Thanks for borrowing responsibly!${bye}`,\n  },\n};\n\nconst message = event.v === 1 ? MESSAGES[event.type] : undefined;\nconst skip = duplicate || !message || !event.recipientEmail;\nconst reason = duplicate ? 'already delivered' : !message ? `unsupported event ${event.type} v${event.v}` : !event.recipientEmail ? 'recipient has no email' : null;\nreturn [{ json: { webhookId, skip, reason, from: FROM, to: event.recipientEmail, ...(message ?? {}) } }];\n"
+      },
+      "id": "c1392498-067e-598b-8c11-ccb4220a1fef",
+      "name": "Compose message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "993c1298-2651-5aea-84e0-5213256c9d24",
+              "leftValue": "={{ $json.skip }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "0eb28cac-c786-5df1-abce-010a1dc62154",
+      "name": "Nothing to send?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, skipped: $json.reason }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "7d2b0e1c-ff67-5324-9642-d1c75a433b3e",
+      "name": "Acknowledge skip (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.from }}",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "09be8714-2f9d-52bc-9199-2c23130865e1",
+      "name": "Send notification",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1540,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "smtp": {
+          "id": "llSmtpMailpit001",
+          "name": "Mailpit (local SMTP)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Mark this webhook-id as delivered so a resend from Convex is skipped.\n// Static data persists only for production (active) executions. Keep ~2 days.\nconst store = $getWorkflowStaticData('global');\nconst delivered = store.delivered ?? {};\nconst now = Date.now();\nfor (const [id, at] of Object.entries(delivered)) if (now - at > 2 * 86400000) delete delivered[id];\ndelivered[$('Compose message').first().json.webhookId] = now;\nstore.delivered = delivered;\nreturn [{ json: { ok: true } }];\n"
+      },
+      "id": "517e417f-f6ac-5d51-afff-873bb96e134d",
+      "name": "Remember delivery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\":true}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "413b674b-0bc4-56f5-85a3-0b702df407ad",
+      "name": "Acknowledge (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Loan event (from Convex)": {
+      "main": [
+        [
+          {
+            "node": "Read signed content",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read signed content": {
+      "main": [
+        [
+          {
+            "node": "Compute expected HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute expected HMAC": {
+      "main": [
+        [
+          {
+            "node": "Check signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check signature": {
+      "main": [
+        [
+          {
+            "node": "Valid signature?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid signature?": {
+      "main": [
+        [
+          {
+            "node": "Compose message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject (401)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose message": {
+      "main": [
+        [
+          {
+            "node": "Nothing to send?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nothing to send?": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge skip (200)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send notification": {
+      "main": [
+        [
+          {
+            "node": "Remember delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Remember delivery": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge (200)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false,
+    "errorWorkflow": "llWfErrorHandlr1",
+    "timezone": "UTC",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "active": false
+}

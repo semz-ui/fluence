@@ -1,0 +1,421 @@
+{
+  "id": "llWfReminders001",
+  "name": "LendLoop B · Due-date reminders",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "9e989b42-7de1-5dbf-8add-b805c4ee0abd",
+      "name": "Every day 09:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Settings for this workflow (not secrets). From inside Docker, the local\n// Convex backend is host.docker.internal; in production use\n// https://<deployment>.convex.site.\nreturn [{ json: {\n  convexSiteUrl: 'http://host.docker.internal:3211',\n  appUrl: 'http://localhost:3000',\n  from: 'LendLoop <no-reply@lendloop.local>',\n} }];\n"
+      },
+      "id": "bad4049d-7fb9-5df7-b4c4-db7d1b518c83",
+      "name": "Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Standard Webhooks request to Convex. The Crypto node that follows signs\n// `signedContent` with the \"Convex Inbound Secret\" credential; this node\n// never sees a secret.\nconst crypto = require('crypto');\nconst prepare = (url, payload) => {\n  const body = JSON.stringify(payload);\n  const webhookId = `msg_${crypto.randomUUID()}`;\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  return { url, body, webhookId, timestamp, signedContent: `${webhookId}.${timestamp}.${body}` };\n};\n\nconst { convexSiteUrl } = $('Config').first().json;\n// Convex decides who gets a reminder today (cadence: −1 day, due day, +3 days, then the lender once).\nreturn [{ json: prepare(`${convexSiteUrl}/api/due-reminders`, {}) }];\n"
+      },
+      "id": "707dde89-72dc-5b7f-a52f-b283b3440ff8",
+      "name": "Prepare due-reminders request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.signedContent }}",
+        "dataPropertyName": "signature",
+        "encoding": "base64"
+      },
+      "id": "c8c1750d-375e-5364-9786-6f81475814d5",
+      "name": "Sign request",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "llCryptoCvxIn001",
+          "name": "Convex Inbound Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "webhook-id",
+              "value": "={{ $json.webhookId }}"
+            },
+            {
+              "name": "webhook-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "webhook-signature",
+              "value": "=v1,{{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "7c98c322-5ca9-5ebb-bab6-c028adc816b3",
+      "name": "Fetch due reminders",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// One item per reminder. No reminders today → no items → the run ends here.\nreturn ($input.first().json.reminders ?? []).map((reminder) => ({ json: reminder }));\n"
+      },
+      "id": "2aeffd09-f154-5061-9072-535ab9350dbc",
+      "name": "One item per reminder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const { appUrl, from } = $('Config').first().json;\nreturn $input.all().map(({ json: r }) => {\n  const hi = `Hi ${r.recipientName},\\n\\n`;\n  const bye = `\\n\\n— LendLoop`;\n  const MESSAGES = {\n    due_tomorrow: [`Reminder: the ${r.toolName} is due back tomorrow`, `${hi}Just a heads-up: the ${r.toolName} you borrowed is due back tomorrow (${r.endDate}).${bye}`],\n    due_today: [`The ${r.toolName} is due back today`, `${hi}The ${r.toolName} is due back today. If you need longer, message the owner in LendLoop.\\n\\n${appUrl}/requests${bye}`],\n    overdue: [`The ${r.toolName} is ${r.daysOverdue} days overdue`, `${hi}The ${r.toolName} was due back on ${r.endDate}. Please return it or contact the owner. This is the last automatic reminder.\\n\\n${appUrl}/requests${bye}`],\n    escalation: [`Your ${r.toolName} is ${r.daysOverdue} days overdue`, `${hi}Your ${r.toolName} was due back on ${r.endDate} and is still out. We've stopped sending automatic reminders to the borrower, so it's best to follow up personally. Their contact details are in LendLoop.\\n\\n${appUrl}/incoming${bye}`],\n  };\n  const [subject, text] = MESSAGES[r.kind] ?? [`About the ${r.toolName}`, `${hi}A loan needs your attention.${bye}`];\n  return { json: { reminderKey: r.reminderKey, from, to: r.recipientEmail, subject, text } };\n});\n"
+      },
+      "id": "03156ca0-da9c-56d9-8fb5-188db16a3c31",
+      "name": "Compose reminder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.from }}",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "29b6eac2-588f-5269-88f4-cca81695bd7b",
+      "name": "Send reminder",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1540,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "smtp": {
+          "id": "llSmtpMailpit001",
+          "name": "Mailpit (local SMTP)"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Standard Webhooks request to Convex. The Crypto node that follows signs\n// `signedContent` with the \"Convex Inbound Secret\" credential; this node\n// never sees a secret.\nconst crypto = require('crypto');\nconst prepare = (url, payload) => {\n  const body = JSON.stringify(payload);\n  const webhookId = `msg_${crypto.randomUUID()}`;\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  return { url, body, webhookId, timestamp, signedContent: `${webhookId}.${timestamp}.${body}` };\n};\n\nconst { convexSiteUrl } = $('Config').first().json;\n// Report each reminder's outcome back to Convex, keyed by reminderKey (idempotent there).\nreturn $input.all().map((item, i) => {\n  const { reminderKey } = $('Compose reminder').itemMatching(i).json;\n  const failed = Boolean(item.json.error);\n  const error = failed ? String(item.json.error?.message ?? item.json.error).slice(0, 500) : undefined;\n  const payload = { reminderKey, status: failed ? 'failed' : 'sent', channel: 'email', ...(error ? { error } : {}) };\n  return { json: prepare(`${convexSiteUrl}/api/reminder-status`, payload) };\n});\n"
+      },
+      "id": "0f95a087-b40c-5aa9-9e33-b4c4f62aa000",
+      "name": "Prepare status write-back",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.signedContent }}",
+        "dataPropertyName": "signature",
+        "encoding": "base64"
+      },
+      "id": "5ec3c811-f9f7-5681-b5e7-196bf2714a6a",
+      "name": "Sign status",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        300
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "llCryptoCvxIn001",
+          "name": "Convex Inbound Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "webhook-id",
+              "value": "={{ $json.webhookId }}"
+            },
+            {
+              "name": "webhook-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "webhook-signature",
+              "value": "=v1,{{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "62f6b148-6d2d-5378-bc03-178b5f1a15fa",
+      "name": "Record reminder status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Every item was processed (one failure doesn't stop the batch). Now fail the\n// run if any write-back didn't land, so the error workflow alerts someone.\nconst failures = $input.all().filter((item) => item.json.error);\nif (failures.length > 0) {\n  throw new Error(`${failures.length} reminder status write-back(s) failed: ${String(failures[0].json.error?.message ?? failures[0].json.error).slice(0, 200)}`);\n}\nreturn [{ json: { recorded: $input.all().length } }];\n"
+      },
+      "id": "cdd85450-8be5-5759-b97a-b756ea785caa",
+      "name": "Fail if any write-back failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        300
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "5167b879-ea60-5b25-bf40-d5fda70bd22c",
+      "name": "Run now (manual test)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        500
+      ]
+    }
+  ],
+  "connections": {
+    "Every day 09:00 UTC": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Prepare due-reminders request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare due-reminders request": {
+      "main": [
+        [
+          {
+            "node": "Sign request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign request": {
+      "main": [
+        [
+          {
+            "node": "Fetch due reminders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch due reminders": {
+      "main": [
+        [
+          {
+            "node": "One item per reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One item per reminder": {
+      "main": [
+        [
+          {
+            "node": "Compose reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose reminder": {
+      "main": [
+        [
+          {
+            "node": "Send reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send reminder": {
+      "main": [
+        [
+          {
+            "node": "Prepare status write-back",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare status write-back": {
+      "main": [
+        [
+          {
+            "node": "Sign status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign status": {
+      "main": [
+        [
+          {
+            "node": "Record reminder status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record reminder status": {
+      "main": [
+        [
+          {
+            "node": "Fail if any write-back failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (manual test)": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": true,
+    "errorWorkflow": "llWfErrorHandlr1",
+    "timezone": "UTC",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "active": false
+}

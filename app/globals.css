@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+/*
+ * LendLoop design tokens. A restrained palette: neutral surfaces, one accent,
+ * and semantic status colors used only by <Tag> (always paired with text).
+ * Components use the semantic names (bg-surface, text-muted, border-line…),
+ * never raw hex values.
+ */
+:root {
+  --bg: #fafaf9;
+  --surface: #ffffff;
+  --line: #e7e5e4;
+  --fg: #1c1917;
+  --muted: #57534e; /* 7:1 on white */
+  --accent: #166534; /* green-800: 7:1 on white */
+  --accent-hover: #14532d;
+  --accent-fg: #ffffff;
+  --danger: #b91c1c;
+  --focus: #2563eb;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c0a09;
+    --surface: #1c1917;
+    --line: #44403c;
+    --fg: #fafaf9;
+    --muted: #d6d3d1;
+    --accent: #4ade80;
+    --accent-hover: #86efac;
+    --accent-fg: #052e16;
+    --danger: #f87171;
+    --focus: #60a5fa;
+  }
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-line: var(--line);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+  --color-danger: var(--danger);
+  --color-focus: var(--focus);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+}
+
+/* Visible focus everywhere (WCAG 2.4.7). Sticky header is offset so focus isn't hidden (2.4.11). */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+html {
+  scroll-padding-top: 5rem;
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.4);
+}

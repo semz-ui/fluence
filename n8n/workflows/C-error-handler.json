@@ -1,0 +1,205 @@
+{
+  "id": "llWfErrorHandlr1",
+  "name": "LendLoop C · Error handler",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "0e1b7c74-e349-56e2-a615-1f88742af34f",
+      "name": "When a LendLoop workflow fails",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// IDs and error messages only. Email addresses are masked in case an SMTP\n// error quotes one (\"recipient rejected: …\").\nconst e = $input.first().json;\nconst mask = (s) => String(s ?? '').replace(/[^\\s<>\"'@]+@[^\\s<>\"'@]+/g, '[email]').slice(0, 500);\nconst alert = {\n  workflow: e.workflow?.name ?? 'unknown workflow',\n  workflowId: e.workflow?.id ?? '',\n  executionId: String(e.execution?.id ?? ''),\n  node: e.execution?.lastNodeExecuted ?? e.trigger?.error?.node?.name ?? '',\n  message: mask(e.execution?.error?.message ?? e.trigger?.error?.message ?? 'Unknown error'),\n  url: e.execution?.url ?? '',\n};\nreturn [{ json: {\n  ...alert,\n  from: 'LendLoop alerts <alerts@lendloop.local>',\n  to: 'ops@lendloop.local',\n  subject: `[LendLoop] ${alert.workflow} failed at \"${alert.node}\"`,\n  text: `Workflow: ${alert.workflow} (${alert.workflowId})\\nExecution: ${alert.executionId}\\nNode: ${alert.node}\\nError: ${alert.message}\\n${alert.url}`,\n} }];\n"
+      },
+      "id": "0966d6b5-18e2-53ee-8752-9e17fe532b32",
+      "name": "Format alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.from }}",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "bcd635d5-4448-5bc0-babb-31a876cdf7e2",
+      "name": "Alert ops (email)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        440,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "smtp": {
+          "id": "llSmtpMailpit001",
+          "name": "Mailpit (local SMTP)"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Standard Webhooks request to Convex. The Crypto node that follows signs\n// `signedContent` with the \"Convex Inbound Secret\" credential; this node\n// never sees a secret.\nconst crypto = require('crypto');\nconst prepare = (url, payload) => {\n  const body = JSON.stringify(payload);\n  const webhookId = `msg_${crypto.randomUUID()}`;\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  return { url, body, webhookId, timestamp, signedContent: `${webhookId}.${timestamp}.${body}` };\n};\n\nconst CONVEX_SITE_URL = 'http://host.docker.internal:3211'; // same value as the Config node in workflow B\nconst a = $('Format alert').first().json;\nconst payload = { workflow: a.workflow, message: a.message, ...(a.node ? { node: a.node } : {}), ...(a.executionId ? { executionId: a.executionId } : {}) };\nreturn [{ json: prepare(`${CONVEX_SITE_URL}/api/automation-error`, payload) }];\n"
+      },
+      "id": "a1737c6c-7148-5ee3-9e5d-47edbe77dca5",
+      "name": "Prepare automation-error report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.signedContent }}",
+        "dataPropertyName": "signature",
+        "encoding": "base64"
+      },
+      "id": "1da8b7a1-5705-5972-9b8e-9dca3d037ce1",
+      "name": "Sign report",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        880,
+        300
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "llCryptoCvxIn001",
+          "name": "Convex Inbound Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "webhook-id",
+              "value": "={{ $json.webhookId }}"
+            },
+            {
+              "name": "webhook-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "webhook-signature",
+              "value": "=v1,{{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "ff95ef57-755a-56e0-b9f9-47b4590f283f",
+      "name": "Report to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "When a LendLoop workflow fails": {
+      "main": [
+        [
+          {
+            "node": "Format alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format alert": {
+      "main": [
+        [
+          {
+            "node": "Alert ops (email)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert ops (email)": {
+      "main": [
+        [
+          {
+            "node": "Prepare automation-error report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare automation-error report": {
+      "main": [
+        [
+          {
+            "node": "Sign report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign report": {
+      "main": [
+        [
+          {
+            "node": "Report to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all",
+    "timezone": "UTC",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "active": false
+}
